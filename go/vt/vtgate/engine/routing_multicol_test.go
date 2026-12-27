@@ -83,39 +83,49 @@ func TestFactorizedMultiColIN(t *testing.T) {
 	left[0] = sqltypes.NewUint64(0x8000000000000000)
 	left[1] = sqltypes.NewUint64(4)
 	right[0] = sqltypes.NewUint64(3)
-	invalid := append(append([]sqltypes.Value(nil), right...), sqltypes.NewVarChar("invalid"), sqltypes.NULL)
-	invalidLeft := append(append([]sqltypes.Value(nil), left...), sqltypes.NewVarChar("invalid"), sqltypes.NULL)
+	invalidRight := append([]sqltypes.Value{sqltypes.NewVarChar("invalid"), sqltypes.NULL}, right...)
+	invalidLeft := append([]sqltypes.Value{sqltypes.NULL, sqltypes.NewVarChar("invalid")}, left...)
+	allInvalid := make([]sqltypes.Value, len(left))
+	for i := range allInvalid {
+		allInvalid[i] = invalidLeft[i%2]
+	}
 	aligned := []*topodatapb.ShardReference{
 		{Name: "first", KeyRange: &topodatapb.KeyRange{End: []byte{0x80, 0x00}}},
 		{Name: "second", KeyRange: &topodatapb.KeyRange{Start: []byte{0x80}, End: []byte{0xff}}},
 		{Name: "last", KeyRange: &topodatapb.KeyRange{Start: []byte{0xff, 0x00}}},
 	}
 
+	const expanded = -1
 	for _, tc := range []struct {
 		name        string
 		hashes      string
 		refs        []*topodatapb.ShardReference
 		left, right []sqltypes.Value
-		factorized  bool
+		rows        int
 	}{
-		{"numeric with normalized boundaries", "numeric,hash", aligned, left, right, true},
-		{"xxhash with typed duplicates", "xxhash,xxhash", aligned, left, right, true},
-		{"complete shard", "hash,hash", []*topodatapb.ShardReference{{Name: "0"}}, left, right, true},
-		{"invalid second hashes", "numeric,hash", aligned, left, invalid, false},
-		{"invalid first hashes", "numeric,hash", aligned, invalidLeft, right, false},
-		{"small list", "numeric,hash", aligned, left[:2], right, false},
-		{"unsupported builtin column hash", "binary,hash", aligned, left, right, false},
-		{"unordered", "numeric,hash", []*topodatapb.ShardReference{aligned[2], aligned[0], aligned[1]}, left, right, false},
-		{"gap", "numeric,hash", []*topodatapb.ShardReference{aligned[0], aligned[2]}, left, right, false},
-		{"overlapping", "numeric,hash", []*topodatapb.ShardReference{aligned[0], {Name: "other"}}, left, right, false},
+		{"numeric with normalized boundaries", "numeric,hash", aligned, left, right, len(left)},
+		{"xxhash with typed duplicates and hashable NULL", "xxhash,xxhash", aligned, invalidLeft, invalidRight, len(invalidLeft)},
+		{"complete shard", "hash,hash", []*topodatapb.ShardReference{{Name: "0"}}, left, right, len(left)},
+		{"invalid second hashes", "numeric,hash", aligned, left, invalidRight, len(left)},
+		{"invalid first hashes", "numeric,hash", aligned, invalidLeft, right, len(left)},
+		{"invalid hashes in both columns", "numeric,hash", aligned, invalidLeft, invalidRight, len(left)},
+		{"invalid first hashes and hashable second column NULL", "numeric,xxhash", aligned, invalidLeft, invalidRight, len(left)},
+		{"all first hashes invalid", "numeric,hash", aligned, allInvalid, right, 0},
+		{"all second hashes invalid", "numeric,hash", aligned, left, allInvalid, 0},
+		{"all hashes invalid", "numeric,hash", aligned, allInvalid, allInvalid, 0},
+		{"small list", "numeric,hash", aligned, left[:2], right, expanded},
+		{"unsupported builtin column hash", "binary,hash", aligned, left, right, expanded},
+		{"unordered", "numeric,hash", []*topodatapb.ShardReference{aligned[2], aligned[0], aligned[1]}, left, right, expanded},
+		{"gap", "numeric,hash", []*topodatapb.ShardReference{aligned[0], aligned[2]}, left, right, expanded},
+		{"overlapping", "numeric,hash", []*topodatapb.ShardReference{aligned[0], {Name: "other"}}, left, right, expanded},
 		{"duplicate shard name", "numeric,hash", []*topodatapb.ShardReference{
 			aligned[0],
 			{Name: aligned[0].Name, KeyRange: &topodatapb.KeyRange{Start: []byte{0x80}}},
-		}, left, right, false},
+		}, left, right, expanded},
 		{"splits a prefix", "numeric,hash", []*topodatapb.ShardReference{
 			{Name: "first", KeyRange: &topodatapb.KeyRange{End: []byte{0x80, 0x37}}},
 			{Name: "last", KeyRange: &topodatapb.KeyRange{Start: []byte{0x80, 0x37}}},
-		}, left, right, false},
+		}, left, right, expanded},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			vin, err := vindexes.CreateVindex("multicol", "test", map[string]string{
@@ -148,11 +158,11 @@ func TestFactorizedMultiColIN(t *testing.T) {
 				require.Equal(t, wantValues, gotValues)
 			}
 			require.Equal(t, len(tc.left)*len(tc.right), fallback.rowCount)
-			if tc.factorized {
-				require.Equal(t, len(tc.left), candidate.rowCount)
-			} else {
-				require.Equal(t, fallback.rowCount, candidate.rowCount)
+			wantRows := tc.rows
+			if wantRows == expanded {
+				wantRows = fallback.rowCount
 			}
+			require.Equal(t, wantRows, candidate.rowCount)
 		})
 	}
 }

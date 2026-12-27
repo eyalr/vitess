@@ -60,10 +60,11 @@ func (rp *RoutingParameters) tryFactorizedMultiColIN(ctx context.Context, vcurso
 	var rows [][]sqltypes.Value
 	var destinations []key.ShardDestination
 	var secondColumn []*querypb.Value
-	if refs := snapshot.Shards(); isPrefixPartition(refs, width) {
+	refs := snapshot.Shards()
+	aligned := isPrefixPartition(refs, width)
+	if aligned {
 		rows, destinations, secondColumn = factorMultiColValues(columns[0], columns[1], width, leftHash, rightHash, refs)
-	}
-	if secondColumn == nil {
+	} else {
 		rows = expandMultiColValues(columns)
 		destinations, err = vin.Map(ctx, vcursor, rows)
 		if err != nil {
@@ -74,11 +75,18 @@ func (rp *RoutingParameters) tryFactorizedMultiColIN(ctx context.Context, vcurso
 	if err != nil {
 		return nil, nil, true, err
 	}
-	values := buildMultiColumnVindexValues(shardValues)
-	if secondColumn != nil {
-		for i := range values {
-			values[i] = append(values[i], secondColumn)
+	if !aligned {
+		return shards, buildMultiColumnVindexValues(shardValues), true, nil
+	}
+
+	// The resolver returns one-column rows in input order on this path.
+	values := make([][][]*querypb.Value, len(shardValues))
+	for i, shardRows := range shardValues {
+		firstColumn := newMultiColProjection(len(shardRows))
+		for _, row := range shardRows {
+			firstColumn.add(row[0])
 		}
+		values[i] = [][]*querypb.Value{firstColumn.values, secondColumn}
 	}
 	return shards, values, true, nil
 }
@@ -122,36 +130,57 @@ func isPrefixPartition(refs []*topodatapb.ShardReference, width int) bool {
 	return true
 }
 
+type multiColProjection struct {
+	seen   map[string]struct{}
+	values []*querypb.Value
+}
+
+func newMultiColProjection(size int) multiColProjection {
+	return multiColProjection{
+		seen:   make(map[string]struct{}, size),
+		values: make([]*querypb.Value, 0, size),
+	}
+}
+
+func (p *multiColProjection) add(value sqltypes.Value) {
+	id := value.String()
+	if _, ok := p.seen[id]; !ok {
+		p.seen[id] = struct{}{}
+		p.values = append(p.values, sqltypes.ValueToProto(value))
+	}
+}
+
 func factorMultiColValues(first, second []sqltypes.Value, width int, leftHash, rightHash vindexes.Hashing, refs []*topodatapb.ShardReference) ([][]sqltypes.Value, []key.ShardDestination, []*querypb.Value) {
+	// A hash error makes every pair containing that value a DestinationNone.
+	// Form the second projection first so an entirely invalid list sends
+	// no rows, regardless of the first list.
+	projection := newMultiColProjection(len(second))
+	for _, value := range second {
+		if _, err := rightHash.Hash(value); err != nil {
+			continue
+		}
+		projection.add(value)
+	}
+	if len(projection.values) == 0 {
+		return nil, nil, nil
+	}
+
 	// With aligned boundaries, every valid second value goes to the same
 	// shard for a given first value. Keep one row per first value in input
 	// order, then attach the same second projection to each touched shard.
-	rows := make([][]sqltypes.Value, len(first))
-	destinations := make([]key.ShardDestination, len(first))
+	rows := make([][]sqltypes.Value, 0, len(first))
+	destinations := make([]key.ShardDestination, 0, len(first))
 	for i, value := range first {
 		hash, err := leftHash.Hash(value)
 		if err != nil {
-			return nil, nil, nil
+			continue
 		}
 		prefix := hash[:width]
 		shard := sort.Search(len(refs)-1, func(j int) bool {
 			return key.Compare(prefix, refs[j].KeyRange.End) < 0
 		})
-		rows[i] = first[i : i+1]
-		destinations[i] = key.DestinationShard(refs[shard].Name)
+		rows = append(rows, first[i:i+1])
+		destinations = append(destinations, key.DestinationShard(refs[shard].Name))
 	}
-
-	seen := make(map[string]struct{}, len(second))
-	projection := make([]*querypb.Value, 0, len(second))
-	for _, value := range second {
-		if _, err := rightHash.Hash(value); err != nil {
-			return nil, nil, nil
-		}
-		str := value.String()
-		if _, exists := seen[str]; !exists {
-			seen[str] = struct{}{}
-			projection = append(projection, sqltypes.ValueToProto(value))
-		}
-	}
-	return rows, destinations, projection
+	return rows, destinations, projection.values
 }
