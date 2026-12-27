@@ -471,11 +471,19 @@ func (rp *RoutingParameters) in(ctx context.Context, vcursor VCursor, bindVars m
 }
 
 func (rp *RoutingParameters) inMultiCol(ctx context.Context, vcursor VCursor, bindVars map[string]*querypb.BindVariable) ([]*srvtopo.ResolvedShard, []map[string]*querypb.BindVariable, error) {
-	rowColValues, isSingleVal, err := generateRowColValues(ctx, vcursor, bindVars, rp.Values)
+	columnValues, isSingleVal, err := evaluateMultiColValues(ctx, vcursor, bindVars, rp.Values)
 	if err != nil {
 		return nil, nil, err
 	}
 
+	if rss, values, used, err := rp.tryFactorizedMultiColIN(ctx, vcursor, columnValues); used {
+		if err != nil {
+			return nil, nil, err
+		}
+		return rss, shardVarsMultiCol(bindVars, values, isSingleVal), nil
+	}
+
+	rowColValues := expandMultiColValues(columnValues)
 	rss, mapVals, err := resolveShardsMultiCol(ctx, vcursor, rp.Vindex.(vindexes.MultiColumn), rp.Keyspace, rowColValues, true /* shardIdsNeeded */)
 	if err != nil {
 		return nil, nil, err
@@ -677,7 +685,7 @@ func shardVarsMultiCol(bv map[string]*querypb.BindVariable, mapVals [][][]*query
 	return shardVars
 }
 
-func generateRowColValues(ctx context.Context, vcursor VCursor, bindVars map[string]*querypb.BindVariable, values []evalengine.Expr) ([][]sqltypes.Value, map[int]any, error) {
+func evaluateMultiColValues(ctx context.Context, vcursor VCursor, bindVars map[string]*querypb.BindVariable, values []evalengine.Expr) ([][]sqltypes.Value, map[int]any, error) {
 	// gather values from all the column in the vindex
 	var multiColValues [][]sqltypes.Value
 	var lv []sqltypes.Value
@@ -699,7 +707,10 @@ func generateRowColValues(ctx context.Context, vcursor VCursor, bindVars map[str
 		}
 		multiColValues = append(multiColValues, lv)
 	}
+	return multiColValues, isSingleVal, nil
+}
 
+func expandMultiColValues(multiColValues [][]sqltypes.Value) [][]sqltypes.Value {
 	/*
 		need to convert them into vindex keys
 		from: cola (1,2) colb (3,4,5)
@@ -715,7 +726,7 @@ func generateRowColValues(ctx context.Context, vcursor VCursor, bindVars map[str
 	for idx := 1; idx < len(multiColValues); idx++ {
 		rowColValues = buildRowColValues(rowColValues, multiColValues[idx])
 	}
-	return rowColValues, isSingleVal, nil
+	return rowColValues
 }
 
 // buildRowColValues will take [1,2][1,3] as left input and [4,5] as right input

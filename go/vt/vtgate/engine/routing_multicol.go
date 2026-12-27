@@ -1,0 +1,143 @@
+/*
+Copyright 2022 The Vitess Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package engine
+
+import (
+	"context"
+	"sort"
+
+	"vitess.io/vitess/go/sqltypes"
+	"vitess.io/vitess/go/vt/key"
+	querypb "vitess.io/vitess/go/vt/proto/query"
+	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
+	"vitess.io/vitess/go/vt/srvtopo"
+	"vitess.io/vitess/go/vt/vtgate/vindexes"
+)
+
+// Keep the existing routing path when either list is small enough that
+// checking the serving partition and factoring the values may cost more.
+const minFactorizedINListSize = 16
+
+func (rp *RoutingParameters) tryFactorizedMultiColIN(ctx context.Context, vcursor VCursor, columns [][]sqltypes.Value) ([]*srvtopo.ResolvedShard, [][][]*querypb.Value, bool, error) {
+	if len(columns) != 2 || len(columns[0]) < minFactorizedINListSize || len(columns[1]) < minFactorizedINListSize {
+		return nil, nil, false, nil
+	}
+	vin, ok := rp.Vindex.(*vindexes.MultiCol)
+	if !ok {
+		return nil, nil, false, nil
+	}
+	width, leftHash, rightHash := vin.TwoColumnHashPrefix()
+	if width == 0 {
+		return nil, nil, false, nil
+	}
+	resolver, ok := vcursor.(interface {
+		ResolveDestinationsMultiColFromTopology(context.Context, string, srvtopo.MultiColDestinationBuilder) ([]*srvtopo.ResolvedShard, [][][]sqltypes.Value, error)
+	})
+	if !ok {
+		return nil, nil, false, nil
+	}
+
+	var secondColumn []*querypb.Value
+	shards, shardValues, err := resolver.ResolveDestinationsMultiColFromTopology(ctx, rp.Keyspace.Name, func(refs []*topodatapb.ShardReference) ([][]sqltypes.Value, []key.ShardDestination, error) {
+		if isPrefixPartition(refs, width) {
+			rows, destinations, suffix := factorMultiColValues(columns[0], columns[1], width, leftHash, rightHash, refs)
+			if suffix != nil {
+				secondColumn = suffix
+				return rows, destinations, nil
+			}
+		}
+		rows := expandMultiColValues(columns)
+		destinations, err := vin.Map(ctx, vcursor, rows)
+		return rows, destinations, err
+	})
+	if err != nil {
+		return nil, nil, true, err
+	}
+	values := buildMultiColumnVindexValues(shardValues)
+	if secondColumn != nil {
+		for i := range values {
+			values[i] = append(values[i], secondColumn)
+		}
+	}
+	return shards, values, true, nil
+}
+
+// isPrefixPartition checks that the shard references partition the full key
+// space in order and that no normalized boundary can split a first fragment.
+func isPrefixPartition(refs []*topodatapb.ShardReference, width int) bool {
+	if len(refs) == 0 {
+		return false
+	}
+	seen := make(map[string]struct{}, len(refs))
+	var previousEnd []byte
+	for i, ref := range refs {
+		if ref == nil || ref.Name == "" {
+			return false
+		}
+		if _, exists := seen[ref.Name]; exists {
+			return false
+		}
+		seen[ref.Name] = struct{}{}
+		start := key.Normalize(ref.KeyRange.GetStart())
+		end := key.Normalize(ref.KeyRange.GetEnd())
+		if !key.Equal(previousEnd, start) || len(end) > width {
+			return false
+		}
+		if i == len(refs)-1 {
+			return len(end) == 0
+		}
+		if len(end) == 0 || key.Compare(start, end) >= 0 {
+			return false
+		}
+		previousEnd = end
+	}
+	return false
+}
+
+func factorMultiColValues(first, second []sqltypes.Value, width int, leftHash, rightHash vindexes.Hashing, refs []*topodatapb.ShardReference) ([][]sqltypes.Value, []key.ShardDestination, []*querypb.Value) {
+	// With aligned boundaries, every valid second value goes to the same
+	// shard for a given first value. Keep one row per first value in input
+	// order, then attach the same second projection to each touched shard.
+	rows := make([][]sqltypes.Value, len(first))
+	destinations := make([]key.ShardDestination, len(first))
+	for i, value := range first {
+		hash, err := leftHash.Hash(value)
+		if err != nil {
+			return nil, nil, nil
+		}
+		prefix := hash[:width]
+		shard := sort.Search(len(refs)-1, func(j int) bool {
+			return key.Compare(prefix, refs[j].KeyRange.End) < 0
+		})
+		rows[i] = first[i : i+1]
+		destinations[i] = key.DestinationShard(refs[shard].Name)
+	}
+
+	seen := make(map[string]struct{}, len(second))
+	projection := make([]*querypb.Value, 0, len(second))
+	for _, value := range second {
+		if _, err := rightHash.Hash(value); err != nil {
+			return nil, nil, nil
+		}
+		str := value.String()
+		if _, exists := seen[str]; !exists {
+			seen[str] = struct{}{}
+			projection = append(projection, sqltypes.ValueToProto(value))
+		}
+	}
+	return rows, destinations, projection
+}

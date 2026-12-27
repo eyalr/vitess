@@ -119,6 +119,28 @@ func (m *MultiCol) PartialVindex() bool {
 	return true
 }
 
+// TwoColumnHashPrefix returns the first fragment width and both hashers for
+// the supported two-column layouts. A zero width means the layout is ineligible.
+func (m *MultiCol) TwoColumnHashPrefix() (int, Hashing, Hashing) {
+	if m.noOfCols != 2 {
+		return 0, nil, nil
+	}
+	first, second := m.columnBytes[0], m.columnBytes[1]
+	if first < 1 || first >= 8 || second < 1 || second > 8-first {
+		return 0, nil, nil
+	}
+	// These built-in hashers are deterministic and return eight bytes on success.
+	left, right := m.columnVdx[0], m.columnVdx[1]
+	for _, column := range [2]Hashing{left, right} {
+		switch column.(type) {
+		case *Hash, *Numeric, *XXHash:
+		default:
+			return 0, nil, nil
+		}
+	}
+	return first, left, right
+}
+
 func (m *MultiCol) mapKsid(colValues []sqltypes.Value) (bool, []byte, error) {
 	if m.noOfCols < len(colValues) {
 		// wrong number of column values were passed

@@ -1110,6 +1110,30 @@ func (vc *VCursorImpl) ResolveDestinationsMultiCol(ctx context.Context, keyspace
 	return rss, values, err
 }
 
+func (vc *VCursorImpl) ResolveDestinationsMultiColFromTopology(ctx context.Context, keyspace string, build srvtopo.MultiColDestinationBuilder) ([]*srvtopo.ResolvedShard, [][][]sqltypes.Value, error) {
+	resolver, ok := vc.resolver.(interface {
+		ResolveDestinationsMultiColFromTopology(context.Context, string, topodatapb.TabletType, srvtopo.MultiColDestinationBuilder) ([]*srvtopo.ResolvedShard, [][][]sqltypes.Value, error)
+	})
+	if !ok {
+		ids, destinations, err := build(nil)
+		if err != nil {
+			return nil, nil, err
+		}
+		return vc.ResolveDestinationsMultiCol(ctx, keyspace, ids, destinations)
+	}
+	rss, values, err := resolver.ResolveDestinationsMultiColFromTopology(ctx, keyspace, vc.tabletType, build)
+	if err != nil {
+		return nil, nil, err
+	}
+	if vc.config.EnableShardRouting {
+		rss, err = vc.fixupPartiallyMovedShards(rss)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	return rss, values, nil
+}
+
 func (vc *VCursorImpl) Session() engine.SessionActions {
 	return vc
 }

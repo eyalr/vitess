@@ -173,6 +173,28 @@ func (r *Resolver) ResolveDestinationsMultiCol(ctx context.Context, keyspace str
 	if err != nil {
 		return nil, nil, err
 	}
+	return r.resolveDestinationsMultiCol(keyspace, tabletType, allShards, ids, destinations)
+}
+
+// MultiColDestinationBuilder builds destinations from the serving partition
+// that will be used to resolve them.
+type MultiColDestinationBuilder func([]*topodatapb.ShardReference) ([][]sqltypes.Value, []key.ShardDestination, error)
+
+// ResolveDestinationsMultiColFromTopology builds and resolves destinations using
+// a single snapshot of the serving partition.
+func (r *Resolver) ResolveDestinationsMultiColFromTopology(ctx context.Context, keyspace string, tabletType topodatapb.TabletType, build MultiColDestinationBuilder) ([]*ResolvedShard, [][][]sqltypes.Value, error) {
+	keyspace, _, allShards, err := r.GetKeyspaceShards(ctx, keyspace, tabletType)
+	if err != nil {
+		return nil, nil, err
+	}
+	ids, destinations, err := build(allShards)
+	if err != nil {
+		return nil, nil, err
+	}
+	return r.resolveDestinationsMultiCol(keyspace, tabletType, allShards, ids, destinations)
+}
+
+func (r *Resolver) resolveDestinationsMultiCol(keyspace string, tabletType topodatapb.TabletType, allShards []*topodatapb.ShardReference, ids [][]sqltypes.Value, destinations []key.ShardDestination) ([]*ResolvedShard, [][][]sqltypes.Value, error) {
 	accumulator := &resultAcc{
 		resolved:   make(map[string]int),
 		resolver:   r,
