@@ -33,9 +33,6 @@ import (
 const minFactorizedINListSize = 16
 
 func (rp *RoutingParameters) tryFactorizedMultiColIN(ctx context.Context, vcursor VCursor, columns [][]sqltypes.Value) ([]*srvtopo.ResolvedShard, [][][]*querypb.Value, bool, error) {
-	if len(columns) != 2 || len(columns[0]) < minFactorizedINListSize || len(columns[1]) < minFactorizedINListSize {
-		return nil, nil, false, nil
-	}
 	vin, ok := rp.Vindex.(*vindexes.MultiCol)
 	if !ok {
 		return nil, nil, false, nil
@@ -45,25 +42,35 @@ func (rp *RoutingParameters) tryFactorizedMultiColIN(ctx context.Context, vcurso
 		return nil, nil, false, nil
 	}
 	resolver, ok := vcursor.(interface {
-		ResolveDestinationsMultiColFromTopology(context.Context, string, srvtopo.MultiColDestinationBuilder) ([]*srvtopo.ResolvedShard, [][][]sqltypes.Value, error)
+		GetMultiColSnapshot(context.Context, string) (srvtopo.MultiColSnapshot, bool, error)
+		ResolveDestinationsMultiColFromSnapshot(srvtopo.MultiColSnapshot, [][]sqltypes.Value, []key.ShardDestination) ([]*srvtopo.ResolvedShard, [][][]sqltypes.Value, error)
 	})
 	if !ok {
 		return nil, nil, false, nil
 	}
 
+	snapshot, ok, err := resolver.GetMultiColSnapshot(ctx, rp.Keyspace.Name)
+	if err != nil {
+		return nil, nil, true, err
+	}
+	if !ok {
+		return nil, nil, false, nil
+	}
+
+	var rows [][]sqltypes.Value
+	var destinations []key.ShardDestination
 	var secondColumn []*querypb.Value
-	shards, shardValues, err := resolver.ResolveDestinationsMultiColFromTopology(ctx, rp.Keyspace.Name, func(refs []*topodatapb.ShardReference) ([][]sqltypes.Value, []key.ShardDestination, error) {
-		if isPrefixPartition(refs, width) {
-			rows, destinations, suffix := factorMultiColValues(columns[0], columns[1], width, leftHash, rightHash, refs)
-			if suffix != nil {
-				secondColumn = suffix
-				return rows, destinations, nil
-			}
+	if refs := snapshot.Shards(); isPrefixPartition(refs, width) {
+		rows, destinations, secondColumn = factorMultiColValues(columns[0], columns[1], width, leftHash, rightHash, refs)
+	}
+	if secondColumn == nil {
+		rows = expandMultiColValues(columns)
+		destinations, err = vin.Map(ctx, vcursor, rows)
+		if err != nil {
+			return nil, nil, true, err
 		}
-		rows := expandMultiColValues(columns)
-		destinations, err := vin.Map(ctx, vcursor, rows)
-		return rows, destinations, err
-	})
+	}
+	shards, shardValues, err := resolver.ResolveDestinationsMultiColFromSnapshot(snapshot, rows, destinations)
 	if err != nil {
 		return nil, nil, true, err
 	}
@@ -82,30 +89,37 @@ func isPrefixPartition(refs []*topodatapb.ShardReference, width int) bool {
 	if len(refs) == 0 {
 		return false
 	}
-	seen := make(map[string]struct{}, len(refs))
 	var previousEnd []byte
 	for i, ref := range refs {
 		if ref == nil || ref.Name == "" {
 			return false
 		}
-		if _, exists := seen[ref.Name]; exists {
-			return false
-		}
-		seen[ref.Name] = struct{}{}
 		start := key.Normalize(ref.KeyRange.GetStart())
 		end := key.Normalize(ref.KeyRange.GetEnd())
 		if !key.Equal(previousEnd, start) || len(end) > width {
 			return false
 		}
 		if i == len(refs)-1 {
-			return len(end) == 0
+			if len(end) != 0 {
+				return false
+			}
+			break
 		}
 		if len(end) == 0 || key.Compare(start, end) >= 0 {
 			return false
 		}
 		previousEnd = end
 	}
-	return false
+
+	// Most unsupported partitions can be rejected without allocating a map.
+	seen := make(map[string]struct{}, len(refs))
+	for _, ref := range refs {
+		if _, exists := seen[ref.Name]; exists {
+			return false
+		}
+		seen[ref.Name] = struct{}{}
+	}
+	return true
 }
 
 func factorMultiColValues(first, second []sqltypes.Value, width int, leftHash, rightHash vindexes.Hashing, refs []*topodatapb.ShardReference) ([][]sqltypes.Value, []key.ShardDestination, []*querypb.Value) {

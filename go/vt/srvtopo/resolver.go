@@ -176,22 +176,37 @@ func (r *Resolver) ResolveDestinationsMultiCol(ctx context.Context, keyspace str
 	return r.resolveDestinationsMultiCol(keyspace, tabletType, allShards, ids, destinations)
 }
 
-// MultiColDestinationBuilder builds destinations from the serving partition
-// that will be used to resolve them.
-type MultiColDestinationBuilder func([]*topodatapb.ShardReference) ([][]sqltypes.Value, []key.ShardDestination, error)
+// MultiColSnapshot holds the serving partition used to both build and resolve
+// multi-column destinations.
+type MultiColSnapshot struct {
+	shards     []*topodatapb.ShardReference
+	resolver   *Resolver
+	keyspace   string
+	tabletType topodatapb.TabletType
+}
 
-// ResolveDestinationsMultiColFromTopology builds and resolves destinations using
-// a single snapshot of the serving partition.
-func (r *Resolver) ResolveDestinationsMultiColFromTopology(ctx context.Context, keyspace string, tabletType topodatapb.TabletType, build MultiColDestinationBuilder) ([]*ResolvedShard, [][][]sqltypes.Value, error) {
+// GetMultiColSnapshot reads the serving partition for a multi-column route.
+func (r *Resolver) GetMultiColSnapshot(ctx context.Context, keyspace string, tabletType topodatapb.TabletType) (MultiColSnapshot, error) {
 	keyspace, _, allShards, err := r.GetKeyspaceShards(ctx, keyspace, tabletType)
 	if err != nil {
-		return nil, nil, err
+		return MultiColSnapshot{}, err
 	}
-	ids, destinations, err := build(allShards)
-	if err != nil {
-		return nil, nil, err
-	}
-	return r.resolveDestinationsMultiCol(keyspace, tabletType, allShards, ids, destinations)
+	return MultiColSnapshot{
+		shards:     allShards,
+		resolver:   r,
+		keyspace:   keyspace,
+		tabletType: tabletType,
+	}, nil
+}
+
+// Shards returns the read-only shard references in this snapshot.
+func (s MultiColSnapshot) Shards() []*topodatapb.ShardReference {
+	return s.shards
+}
+
+// Resolve resolves destinations against the same snapshot.
+func (s MultiColSnapshot) Resolve(ids [][]sqltypes.Value, destinations []key.ShardDestination) ([]*ResolvedShard, [][][]sqltypes.Value, error) {
+	return s.resolver.resolveDestinationsMultiCol(s.keyspace, s.tabletType, s.shards, ids, destinations)
 }
 
 func (r *Resolver) resolveDestinationsMultiCol(keyspace string, tabletType topodatapb.TabletType, allShards []*topodatapb.ShardReference, ids [][]sqltypes.Value, destinations []key.ShardDestination) ([]*ResolvedShard, [][][]sqltypes.Value, error) {

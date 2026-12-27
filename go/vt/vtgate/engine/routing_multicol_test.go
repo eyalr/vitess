@@ -59,12 +59,14 @@ type factorizedMultiColTestCursor struct {
 	*expandedMultiColTestCursor
 }
 
-func (c *factorizedMultiColTestCursor) ResolveDestinationsMultiColFromTopology(ctx context.Context, ks string, build srvtopo.MultiColDestinationBuilder) ([]*srvtopo.ResolvedShard, [][][]sqltypes.Value, error) {
-	return c.resolver.ResolveDestinationsMultiColFromTopology(ctx, ks, topodatapb.TabletType_PRIMARY, func(refs []*topodatapb.ShardReference) ([][]sqltypes.Value, []key.ShardDestination, error) {
-		ids, destinations, err := build(refs)
-		c.rowCount = len(ids)
-		return ids, destinations, err
-	})
+func (c *factorizedMultiColTestCursor) GetMultiColSnapshot(ctx context.Context, ks string) (srvtopo.MultiColSnapshot, bool, error) {
+	snapshot, err := c.resolver.GetMultiColSnapshot(ctx, ks, topodatapb.TabletType_PRIMARY)
+	return snapshot, true, err
+}
+
+func (c *factorizedMultiColTestCursor) ResolveDestinationsMultiColFromSnapshot(snapshot srvtopo.MultiColSnapshot, ids [][]sqltypes.Value, destinations []key.ShardDestination) ([]*srvtopo.ResolvedShard, [][][]sqltypes.Value, error) {
+	c.rowCount = len(ids)
+	return snapshot.Resolve(ids, destinations)
 }
 
 func TestFactorizedMultiColIN(t *testing.T) {
@@ -106,6 +108,10 @@ func TestFactorizedMultiColIN(t *testing.T) {
 		{"unordered", "numeric,hash", []*topodatapb.ShardReference{aligned[2], aligned[0], aligned[1]}, left, right, false},
 		{"gap", "numeric,hash", []*topodatapb.ShardReference{aligned[0], aligned[2]}, left, right, false},
 		{"overlapping", "numeric,hash", []*topodatapb.ShardReference{aligned[0], {Name: "other"}}, left, right, false},
+		{"duplicate shard name", "numeric,hash", []*topodatapb.ShardReference{
+			aligned[0],
+			{Name: aligned[0].Name, KeyRange: &topodatapb.KeyRange{Start: []byte{0x80}}},
+		}, left, right, false},
 		{"splits a prefix", "numeric,hash", []*topodatapb.ShardReference{
 			{Name: "first", KeyRange: &topodatapb.KeyRange{End: []byte{0x80, 0x37}}},
 			{Name: "last", KeyRange: &topodatapb.KeyRange{Start: []byte{0x80, 0x37}}},

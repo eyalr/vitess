@@ -1110,18 +1110,19 @@ func (vc *VCursorImpl) ResolveDestinationsMultiCol(ctx context.Context, keyspace
 	return rss, values, err
 }
 
-func (vc *VCursorImpl) ResolveDestinationsMultiColFromTopology(ctx context.Context, keyspace string, build srvtopo.MultiColDestinationBuilder) ([]*srvtopo.ResolvedShard, [][][]sqltypes.Value, error) {
+func (vc *VCursorImpl) GetMultiColSnapshot(ctx context.Context, keyspace string) (srvtopo.MultiColSnapshot, bool, error) {
 	resolver, ok := vc.resolver.(interface {
-		ResolveDestinationsMultiColFromTopology(context.Context, string, topodatapb.TabletType, srvtopo.MultiColDestinationBuilder) ([]*srvtopo.ResolvedShard, [][][]sqltypes.Value, error)
+		GetMultiColSnapshot(context.Context, string, topodatapb.TabletType) (srvtopo.MultiColSnapshot, error)
 	})
 	if !ok {
-		ids, destinations, err := build(nil)
-		if err != nil {
-			return nil, nil, err
-		}
-		return vc.ResolveDestinationsMultiCol(ctx, keyspace, ids, destinations)
+		return srvtopo.MultiColSnapshot{}, false, nil
 	}
-	rss, values, err := resolver.ResolveDestinationsMultiColFromTopology(ctx, keyspace, vc.tabletType, build)
+	snapshot, err := resolver.GetMultiColSnapshot(ctx, keyspace, vc.tabletType)
+	return snapshot, true, err
+}
+
+func (vc *VCursorImpl) ResolveDestinationsMultiColFromSnapshot(snapshot srvtopo.MultiColSnapshot, ids [][]sqltypes.Value, destinations []key.ShardDestination) ([]*srvtopo.ResolvedShard, [][][]sqltypes.Value, error) {
+	rss, values, err := snapshot.Resolve(ids, destinations)
 	if err != nil {
 		return nil, nil, err
 	}

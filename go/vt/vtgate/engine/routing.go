@@ -476,11 +476,13 @@ func (rp *RoutingParameters) inMultiCol(ctx context.Context, vcursor VCursor, bi
 		return nil, nil, err
 	}
 
-	if rss, values, used, err := rp.tryFactorizedMultiColIN(ctx, vcursor, columnValues); used {
-		if err != nil {
-			return nil, nil, err
+	if len(columnValues) == 2 && len(columnValues[0]) >= minFactorizedINListSize && len(columnValues[1]) >= minFactorizedINListSize {
+		if rss, values, used, err := rp.tryFactorizedMultiColIN(ctx, vcursor, columnValues); used {
+			if err != nil {
+				return nil, nil, err
+			}
+			return rss, shardVarsMultiCol(bindVars, values, isSingleVal), nil
 		}
-		return rss, shardVarsMultiCol(bindVars, values, isSingleVal), nil
 	}
 
 	rowColValues := expandMultiColValues(columnValues)
